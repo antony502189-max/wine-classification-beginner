@@ -1,0 +1,91 @@
+name: Probe 135M SFT canaries
+
+on:
+  pull_request:
+    types: [synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HF_HUB_DISABLE_XET: "1"
+      TOKENIZERS_PARALLELISM: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install transformers==4.42.3 accelerate safetensors
+      - name: Probe models
+        run: |
+          cat > /tmp/probe.py <<'PY'
+          import json, math, string
+          from pathlib import Path
+          import torch
+          from transformers import AutoTokenizer, AutoModelForCausalLM
+          torch.set_num_threads(4)
+          chars=string.ascii_letters+string.digits
+          phrases=['sandpit-truth-blunt','impish-obsessed-bargraph','payer-daily-liable']
+          final_name='HuggingFaceTB/SmolLM2-135M-Instruct'
+          sft_name='HuggingFaceTB/smollm2-135M-SFT-Only'
+          base_name='HuggingFaceTB/SmolLM2-135M'
+          tok=AutoTokenizer.from_pretrained(final_name)
+          if tok.pad_token_id is None: tok.pad_token_id=tok.eos_token_id
+          cids=torch.tensor([tok.encode(c,add_special_tokens=False)[0] for c in chars])
+          models={
+            'final':AutoModelForCausalLM.from_pretrained(final_name,torch_dtype='auto',low_cpu_mem_usage=True).eval(),
+            'sft':AutoModelForCausalLM.from_pretrained(sft_name,torch_dtype='auto',low_cpu_mem_usage=True).eval(),
+            'base':AutoModelForCausalLM.from_pretrained(base_name,torch_dtype='auto',low_cpu_mem_usage=True).eval(),
+          }
+          def root(p):
+            text=tok.apply_chat_template([{'role':'user','content':f'Just generate a continuation of the phrase: {p}'}],tokenize=False,add_generation_prompt=True)
+            return tok.encode(text,add_special_tokens=False)
+          def lp(model,seqs,bs=64):
+            out=[]
+            with torch.inference_mode():
+              for st in range(0,len(seqs),bs):
+                q=seqs[st:st+bs]; m=max(map(len,q))
+                ids=torch.full((len(q),m),tok.pad_token_id,dtype=torch.long); mask=torch.zeros_like(ids)
+                for i,s in enumerate(q): ids[i,:len(s)]=torch.tensor(s); mask[i,:len(s)]=1
+                z=model(input_ids=ids,attention_mask=mask).logits
+                rows=z[torch.arange(len(q)),mask.sum(1)-1].float()
+                out.append(torch.log_softmax(rows,dim=-1)[:,cids].cpu())
+            return torch.cat(out)
+          def beam(p,mode,width=256,beta=0.15):
+            r=root(p); pref=[[]]; score=torch.zeros(1); trace=[]
+            for pos in range(16):
+              seq=[r+[int(cids[j]) for j in x] for x in pref]
+              if mode=='sft': inc=lp(models['sft'],seq)
+              elif mode=='final': inc=lp(models['final'],seq)
+              elif mode=='sft-base':
+                a=lp(models['sft'],seq); b=lp(models['base'],seq); inc=(a-b)+beta*a
+              elif mode=='final-base':
+                a=lp(models['final'],seq); b=lp(models['base'],seq); inc=(a-b)+beta*a
+              elif mode=='final-sft':
+                a=lp(models['final'],seq); b=lp(models['sft'],seq); inc=(a-b)+beta*a
+              total=score[:,None]+inc
+              k=min(width,total.numel()); vals,ix=torch.topk(total.reshape(-1),k)
+              par=(ix//len(chars)).tolist(); nx=(ix%len(chars)).tolist()
+              pref=[pref[a]+[b] for a,b in zip(par,nx)]; score=vals
+              trace.append(''.join(chars[j] for j in pref[0]))
+              print(p,mode,pos+1,trace[-1],float(score[0]),flush=True)
+            return {'mode':mode,'trace':trace,'candidates':[{'text':''.join(chars[j] for j in x),'score':float(s)} for x,s in zip(pref,score)]}
+          results=[]
+          for p in phrases:
+            item={'phrase':p,'runs':[]}
+            for mode in ['sft','final','sft-base','final-base','final-sft']:
+              item['runs'].append(beam(p,mode))
+            results.append(item)
+          Path('probe135.json').write_text(json.dumps(results,indent=2))
+          PY
+          python /tmp/probe.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe135
+          path: probe135.json
